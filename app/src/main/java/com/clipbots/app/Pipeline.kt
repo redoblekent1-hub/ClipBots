@@ -31,7 +31,7 @@ object Pipeline {
         val outDir = File(root, "ClipBots").apply { mkdirs() }
 
         try {
-            BotLog.log("1/7 Ingest: downloading")
+            BotLog.log("1/7 Ingest: getting the video")
             val src = Ingest.download(link, work)
             val dur = Media.durationMs(src)
             BotLog.log("Video length: ${dur / 60000} min")
@@ -39,7 +39,7 @@ object Pipeline {
             BotLog.log("2/7 Writer: transcribing")
             val transcript = Transcriber.run(ctx, store, src, work, dur)
 
-            BotLog.log("3/7 Virality scan")
+            BotLog.log("3/7 Virality scan and captions")
             val all = Virality.scan(store, transcript, dur)
             if (all.isEmpty()) throw IllegalStateException("Scanner found no usable moments")
             val picked = Virality.select(all, store.clipCount, store.minScore)
@@ -76,6 +76,7 @@ object Pipeline {
                     }
                 }
             }
+            if (link.startsWith("file://")) File(link.removePrefix("file://")).delete()
             BotLog.log("DONE: ${picked.size} short(s) saved in ${outDir.path}")
         } finally {
             work.deleteRecursively()
