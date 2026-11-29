@@ -63,6 +63,7 @@ class MainActivity : Activity() {
         val base = field("API base URL", store.baseUrl)
         val key = field("API key", store.apiKey, secret = true)
         val model = field("Chat model", store.model)
+        val stt = field("Transcription model", store.sttModel)
         val voice = field("TTS voice (alloy, nova, onyx...)", store.voice)
         val clips = field("Shorts per video (1-10)", store.clipCount.toString(), number = true)
         val minScore = field("Minimum virality score (0-100)", store.minScore.toString(), number = true)
@@ -84,6 +85,7 @@ class MainActivity : Activity() {
             store.baseUrl = base.text.toString().trim()
             store.apiKey = key.text.toString().trim()
             store.model = model.text.toString().trim()
+            store.sttModel = stt.text.toString().trim()
             store.voice = voice.text.toString().trim()
             store.clipCount = clips.text.toString().toIntOrNull()?.coerceIn(1, 10) ?: 3
             store.minScore = minScore.text.toString().toIntOrNull()?.coerceIn(0, 100) ?: 60
