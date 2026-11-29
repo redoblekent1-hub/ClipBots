@@ -15,16 +15,18 @@ import android.os.Looper
 import android.provider.Settings
 import android.text.InputType
 import android.widget.*
+import java.io.File
 
 class MainActivity : Activity() {
     private lateinit var store: Store
     private lateinit var logView: TextView
     private lateinit var queueView: TextView
     private val ui = Handler(Looper.getMainLooper())
+    private val pickCode = 42
 
     private val tick = object : Runnable {
         override fun run() {
-            queueView.text = "Queue: ${store.size()} link(s) waiting | ${Scheduler.pending(store)} post(s) scheduled"
+            queueView.text = "Now: ${BotLog.stage}\nQueue: ${store.size()} video(s) waiting | ${Scheduler.pending(store)} post(s) scheduled"
             ui.postDelayed(this, 3000)
         }
     }
@@ -67,6 +69,7 @@ class MainActivity : Activity() {
         val voice = field("TTS voice (alloy, nova, onyx...)", store.voice)
         val clips = field("Shorts per video (1-10)", store.clipCount.toString(), number = true)
         val minScore = field("Minimum virality score (0-100)", store.minScore.toString(), number = true)
+        val rules = field("Caption rules (topic, tone, language...)", store.captionRules)
         val c1080 = check("Export 1080p (off = 720p, faster and cooler)", store.p1080)
         val c916 = check("Export 9:16 vertical (shorts)", store.out916)
         val c169 = check("Export 16:9 horizontal", store.out169)
@@ -74,13 +77,31 @@ class MainActivity : Activity() {
         val cAuto = check("Auto-post shorts (9:16) after rendering", store.autoPost)
         val cYT = check("Post to YouTube Shorts", store.postYT)
         val cFB = check("Post to Facebook Reels", store.postFB)
+        val cIG = check("Post to Instagram Reels (experimental)", store.postIG)
         val times = field("Post times, 24h, comma separated", store.postTimes)
+
+        val dayLabel = TextView(this)
+        dayLabel.text = "Post on these days:"
+        root.addView(dayLabel)
+        val dayNames = listOf("Su", "Mo", "Tu", "We", "Th", "Fr", "Sa")
+        val dayRow = LinearLayout(this)
+        dayRow.orientation = LinearLayout.HORIZONTAL
+        val dayBoxes = dayNames.mapIndexed { i, n ->
+            val cb = CheckBox(this)
+            cb.text = n
+            cb.isChecked = store.postDays.getOrNull(i) != '0'
+            dayRow.addView(cb)
+            cb
+        }
+        root.addView(dayRow)
+
         val extraTags = field("Extra hashtags on every post (optional)", store.extraTags)
         val cDel = check("Delete the video file after it is posted", store.deleteAfter)
         val ytId = field("YouTube OAuth client ID", store.ytClientId)
         val ytSecret = field("YouTube OAuth client secret", store.ytClientSecret, secret = true)
         val fbPage = field("Facebook Page ID", store.fbPageId)
         val fbTok = field("Facebook Page access token", store.fbToken, secret = true)
+        val igId = field("Instagram Business account ID (optional)", store.igUserId)
         button("Save settings") {
             store.baseUrl = base.text.toString().trim()
             store.apiKey = key.text.toString().trim()
@@ -89,6 +110,7 @@ class MainActivity : Activity() {
             store.voice = voice.text.toString().trim()
             store.clipCount = clips.text.toString().toIntOrNull()?.coerceIn(1, 10) ?: 3
             store.minScore = minScore.text.toString().toIntOrNull()?.coerceIn(0, 100) ?: 60
+            store.captionRules = rules.text.toString().trim()
             store.p1080 = c1080.isChecked
             store.out916 = c916.isChecked || !c169.isChecked
             store.out169 = c169.isChecked
@@ -96,13 +118,16 @@ class MainActivity : Activity() {
             store.autoPost = cAuto.isChecked
             store.postYT = cYT.isChecked
             store.postFB = cFB.isChecked
+            store.postIG = cIG.isChecked
             store.postTimes = times.text.toString().trim()
+            store.postDays = dayBoxes.joinToString("") { if (it.isChecked) "1" else "0" }
             store.extraTags = extraTags.text.toString().trim()
             store.deleteAfter = cDel.isChecked
             store.ytClientId = ytId.text.toString().trim()
             store.ytClientSecret = ytSecret.text.toString().trim()
             store.fbPageId = fbPage.text.toString().trim()
             store.fbToken = fbTok.text.toString().trim()
+            store.igUserId = igId.text.toString().trim()
             Toast.makeText(this, "Saved", Toast.LENGTH_SHORT).show()
         }
         button("Connect YouTube (device code)") {
@@ -129,7 +154,15 @@ class MainActivity : Activity() {
             )
         }
 
-        val link = field("Direct video link (.mp4)", "")
+        button("Pick videos from my phone") {
+            val i = Intent(Intent.ACTION_OPEN_DOCUMENT)
+            i.addCategory(Intent.CATEGORY_OPENABLE)
+            i.type = "video/*"
+            i.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+            startActivityForResult(i, pickCode)
+        }
+
+        val link = field("Or paste a direct video link (.mp4)", "")
         button("Add link to queue") {
             val u = link.text.toString().trim()
             if (u.startsWith("http")) { store.enqueue(u); link.setText("") }
@@ -156,6 +189,39 @@ class MainActivity : Activity() {
         root.addView(logView)
 
         setContentView(ScrollView(this).apply { addView(root) })
+    }
+
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode != pickCode || resultCode != RESULT_OK || data == null) return
+
+        val uris = ArrayList<Uri>()
+        val cd = data.clipData
+        if (cd != null) {
+            for (k in 0 until cd.itemCount) uris.add(cd.getItemAt(k).uri)
+        } else {
+            data.data?.let { uris.add(it) }
+        }
+        if (uris.isEmpty()) return
+        Toast.makeText(this, "Copying ${uris.size} video(s)...", Toast.LENGTH_SHORT).show()
+
+        Thread {
+            val dir = File(getExternalFilesDir(null) ?: filesDir, "inbox")
+            dir.mkdirs()
+            var n = 0
+            for (u in uris) {
+                try {
+                    val f = File(dir, "pick_${System.currentTimeMillis()}_$n.mp4")
+                    val input = contentResolver.openInputStream(u) ?: throw IllegalStateException("cannot open video")
+                    input.use { i -> f.outputStream().use { o -> i.copyTo(o) } }
+                    store.enqueue("file://${f.absolutePath}")
+                    BotLog.log("Added video: ${f.name}")
+                    n++
+                } catch (e: Exception) {
+                    BotLog.log("Could not add video: ${e.message}")
+                }
+            }
+        }.start()
     }
 
     override fun onResume() {
