@@ -66,9 +66,14 @@ object Media {
     }
 }
 
-/** BOT 1: takes the link, downloads the long-form video. */
+/** BOT 1: takes a picked video (file://) or a direct link and gets the long-form video ready. */
 object Ingest {
     fun download(url: String, dir: File): File {
+        if (url.startsWith("file://")) {
+            val f = File(url.removePrefix("file://"))
+            if (!f.exists()) throw IOException("The picked video file is missing")
+            return f
+        }
         val out = File(dir, "source.mp4")
         val c = URL(url).openConnection() as HttpURLConnection
         c.connectTimeout = 20_000
@@ -76,7 +81,7 @@ object Ingest {
         c.instanceFollowRedirects = true
         val type = c.contentType ?: ""
         if (type.startsWith("text/html")) {
-            throw IOException("That is a web page, not a direct video file. (YouTube-style links need yt-dlp, see README.)")
+            throw IOException("That is a web page, not a direct video file. Pick the video from your phone instead.")
         }
         c.inputStream.use { i -> out.outputStream().use { o -> i.copyTo(o) } }
         return out
@@ -130,14 +135,17 @@ data class Candidate(
 )
 
 /**
- * BOT 2b: VIRALITY SCANNER. Reads the transcript, finds self-contained moments that
- * could work as vertical shorts, and scores each 0-100. Also writes the title and hook line.
+ * BOT 2b: VIRALITY SCANNER + SEO CAPTION WRITER. Reads the transcript, finds self-contained
+ * moments that could work as vertical shorts, scores each 0-100, and writes the title, hook,
+ * caption and hashtags (following your caption rules).
  * Note: this is an AI estimate from the content, not real audience data.
  */
 object Virality {
     private const val MAX_SHORT_MS = 60_000L
 
     fun scan(s: Store, transcript: String, durMs: Long): List<Candidate> {
+        val rules = if (s.captionRules.isBlank()) "" else
+            " The user wants these extra rules applied to titles, descriptions and hashtags: ${s.captionRules.take(500)}."
         val system = "You are a viral short-form content analyst for TikTok, Reels and YouTube Shorts. " +
             "You get a timestamped transcript of a long video. Find 6 to 10 self-contained moments of 20 to 60 seconds that could work as vertical shorts. " +
             "Start each at the beginning of a sentence and end at a natural stop. " +
@@ -146,7 +154,7 @@ object Virality {
             "Reply ONLY with JSON: {\"clips\":[{\"title\":\"\",\"hook\":\"\",\"score\":0,\"reason\":\"\",\"description\":\"\",\"hashtags\":[\"\"],\"start\":0.0,\"end\":0.0}]} " +
             "where title is max 6 words, hook is one punchy spoken line under 15 words, reason is one short sentence, " +
             "description is a 1 to 2 sentence social media caption that ends with a question or call to action, " +
-            "hashtags is 5 to 8 relevant hashtags without the # symbol and without spaces, times are in seconds."
+            "hashtags is 5 to 8 relevant hashtags without the # symbol and without spaces, times are in seconds." + rules
         val body = JSONObject()
             .put("model", s.model)
             .put("response_format", JSONObject().put("type", "json_object"))
