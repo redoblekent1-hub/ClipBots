@@ -99,7 +99,7 @@ object Transcriber {
             Editor.extractAudio(ctx, src, start, end, audio)
             val raw = Api.multipart(
                 "${s.baseUrl}/audio/transcriptions", s.apiKey,
-                mapOf("model" to "whisper-1", "response_format" to "verbose_json"),
+                mapOf("model" to s.sttModel, "response_format" to "verbose_json"),
                 "file", audio,
             )
             audio.delete()
