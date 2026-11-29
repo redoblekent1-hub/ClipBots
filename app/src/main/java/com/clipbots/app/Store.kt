@@ -21,6 +21,9 @@ class Store(ctx: Context) {
     var model: String
         get() = p.getString("model", "gpt-4o-mini")!!
         set(v) { p.edit().putString("model", v).apply() }
+    var sttModel: String
+        get() = p.getString("sttModel", "whisper-1")!!
+        set(v) { p.edit().putString("sttModel", v).apply() }
     var voice: String
         get() = p.getString("voice", "alloy")!!
         set(v) { p.edit().putString("voice", v).apply() }
