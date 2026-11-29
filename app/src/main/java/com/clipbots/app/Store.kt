@@ -49,6 +49,9 @@ class Store(ctx: Context) {
     var minScore: Int
         get() = p.getInt("minScore", 60)
         set(v) { p.edit().putInt("minScore", v).apply() }
+    var captionRules: String
+        get() = p.getString("captionRules", "")!!
+        set(v) { p.edit().putString("captionRules", v).apply() }
 
     var ytClientId: String
         get() = p.getString("ytClientId", "")!!
@@ -71,6 +74,9 @@ class Store(ctx: Context) {
     var fbToken: String
         get() = p.getString("fbToken", "")!!
         set(v) { p.edit().putString("fbToken", v).apply() }
+    var igUserId: String
+        get() = p.getString("igUserId", "")!!
+        set(v) { p.edit().putString("igUserId", v).apply() }
     var autoPost: Boolean
         get() = p.getBoolean("autoPost", false)
         set(v) { p.edit().putBoolean("autoPost", v).apply() }
@@ -80,9 +86,15 @@ class Store(ctx: Context) {
     var postFB: Boolean
         get() = p.getBoolean("postFB", true)
         set(v) { p.edit().putBoolean("postFB", v).apply() }
+    var postIG: Boolean
+        get() = p.getBoolean("postIG", false)
+        set(v) { p.edit().putBoolean("postIG", v).apply() }
     var postTimes: String
         get() = p.getString("postTimes", "09:00,13:00,19:00")!!
         set(v) { p.edit().putString("postTimes", v).apply() }
+    var postDays: String
+        get() = p.getString("postDays", "1111111")!!
+        set(v) { p.edit().putString("postDays", v).apply() }
     var extraTags: String
         get() = p.getString("extraTags", "")!!
         set(v) { p.edit().putString("extraTags", v).apply() }
@@ -118,12 +130,15 @@ class Store(ctx: Context) {
 object BotLog {
     private val lines = ArrayDeque<String>()
     @Volatile var listener: (() -> Unit)? = null
+    @Volatile var stage: String = "Idle"
 
     @Synchronized fun log(s: String) {
         val t = SimpleDateFormat("HH:mm:ss", Locale.US).format(Date())
         lines.addLast("$t  $s")
         while (lines.size > 150) lines.removeFirst()
         android.util.Log.i("ClipBots", s)
+        if (s.length > 3 && s[0].isDigit() && s.startsWith("/7 ", 1)) stage = s
+        else if (s.startsWith("DONE") || s.startsWith("FAILED") || s.startsWith("Giving up")) stage = "Idle"
         listener?.invoke()
     }
 
