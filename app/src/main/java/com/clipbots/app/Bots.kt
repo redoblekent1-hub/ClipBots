@@ -143,6 +143,26 @@ data class Candidate(
 object Virality {
     private const val MAX_SHORT_MS = 60_000L
 
+    /** Reads a time in seconds from the first matching key. Accepts numbers, "12.5", or "01:23" / "1:02:03". */
+    private fun num(o: JSONObject, vararg keys: String): Double? {
+        for (k in keys) {
+            if (!o.has(k)) continue
+            val v = o.opt(k)
+            if (v is Number) return v.toDouble()
+            if (v is String) {
+                val t = v.trim()
+                t.toDoubleOrNull()?.let { return it }
+                val parts = t.split(":").map { it.toDoubleOrNull() }
+                if (parts.isNotEmpty() && parts.all { it != null }) {
+                    var sec = 0.0
+                    for (x in parts) sec = sec * 60 + x!!
+                    return sec
+                }
+            }
+        }
+        return null
+    }
+
     fun scan(s: Store, transcript: String, durMs: Long): List<Candidate> {
         val rules = if (s.captionRules.isBlank()) "" else
             " The user wants these extra rules applied to titles, descriptions and hashtags: ${s.captionRules.take(500)}."
@@ -152,9 +172,10 @@ object Virality {
             "Score each from 0 to 100 on: hook strength in the first 3 seconds, emotional intensity or surprise, curiosity gap, clarity without outside context, payoff or punchline, and shareability. " +
             "Be strict: most moments should score under 70. " +
             "Reply ONLY with JSON: {\"clips\":[{\"title\":\"\",\"hook\":\"\",\"score\":0,\"reason\":\"\",\"description\":\"\",\"hashtags\":[\"\"],\"start\":0.0,\"end\":0.0}]} " +
-            "where title is max 6 words, hook is one punchy spoken line under 15 words, reason is one short sentence, " +
+            "Use exactly these key names, including start and end as plain numbers of seconds. " +
+            "title is max 6 words, hook is one punchy spoken line under 15 words, reason is one short sentence, " +
             "description is a 1 to 2 sentence social media caption that ends with a question or call to action, " +
-            "hashtags is 5 to 8 relevant hashtags without the # symbol and without spaces, times are in seconds." + rules
+            "hashtags is 5 to 8 relevant hashtags without the # symbol and without spaces." + rules
         val body = JSONObject()
             .put("model", s.model)
             .put("response_format", JSONObject().put("type", "json_object"))
@@ -167,20 +188,27 @@ object Virality {
 
         val out = ArrayList<Candidate>()
         for (i in 0 until arr.length()) {
-            val o = arr.getJSONObject(i)
-            val st = (o.getDouble("start") * 1000).toLong().coerceIn(0, durMs)
-            var en = (o.getDouble("end") * 1000).toLong().coerceIn(0, durMs)
+            val o = arr.optJSONObject(i) ?: continue
+            val sSec = num(o, "start", "start_time", "startTime", "start_seconds", "begin") ?: continue
+            val eSec = num(o, "end", "end_time", "endTime", "end_seconds", "stop") ?: continue
+            val st = (sSec * 1000).toLong().coerceIn(0, durMs)
+            var en = (eSec * 1000).toLong().coerceIn(0, durMs)
             if (en - st > MAX_SHORT_MS) en = st + MAX_SHORT_MS
             if (en - st < 10_000) continue
             val ht = ArrayList<String>()
             val ha = o.optJSONArray("hashtags")
-            if (ha != null) for (k in 0 until ha.length()) ht.add(ha.optString(k))
+            if (ha != null) {
+                for (k in 0 until ha.length()) ht.add(ha.optString(k))
+            } else {
+                o.optString("hashtags", "").split(Regex("[,\\s]+")).filter { it.isNotBlank() }.forEach { ht.add(it) }
+            }
             out.add(Candidate(
                 o.optString("title", "Clip ${i + 1}"), o.optString("hook", ""),
                 o.optInt("score", 0).coerceIn(0, 100), o.optString("reason", ""), st, en,
                 o.optString("description", ""), ht,
             ))
         }
+        if (out.isEmpty()) BotLog.log("Scanner reply was: ${content.take(300)}")
         return out.sortedByDescending { it.score }
     }
 
