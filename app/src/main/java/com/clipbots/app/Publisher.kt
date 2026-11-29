@@ -32,6 +32,13 @@ object Http {
         val st = if (code in 200..299) c.inputStream else c.errorStream
         return code to (st?.use { String(it.readBytes()) } ?: "")
     }
+
+    fun get(url: String): Pair<Int, String> {
+        val c = URL(url).openConnection() as HttpURLConnection
+        c.connectTimeout = 30_000
+        c.readTimeout = 60_000
+        return readBody(c)
+    }
 }
 
 /** Connects your YouTube channel using Google's "device code" login (no redirect page needed). */
@@ -91,11 +98,16 @@ data class Post(
     var whenMs: Long,
     var yt: String,   // pending | done | failed | off
     var fb: String,
+    var ig: String,
     var tries: Int,
 ) {
+    val isPending: Boolean get() = yt == "pending" || fb == "pending" || ig == "pending"
+    val anyFailed: Boolean get() = yt == "failed" || fb == "failed" || ig == "failed"
+
     fun toJson(): JSONObject = JSONObject()
         .put("id", id).put("file", file).put("title", title).put("caption", caption)
-        .put("tags", JSONArray(tags)).put("when", whenMs).put("yt", yt).put("fb", fb).put("tries", tries)
+        .put("tags", JSONArray(tags)).put("when", whenMs)
+        .put("yt", yt).put("fb", fb).put("ig", ig).put("tries", tries)
 
     companion object {
         fun from(o: JSONObject): Post {
@@ -103,13 +115,14 @@ data class Post(
             return Post(
                 o.getString("id"), o.getString("file"), o.getString("title"), o.getString("caption"),
                 (0 until ta.length()).map { ta.getString(it) },
-                o.getLong("when"), o.getString("yt"), o.getString("fb"), o.optInt("tries", 0),
+                o.getLong("when"), o.getString("yt"), o.getString("fb"), o.optString("ig", "off"),
+                o.optInt("tries", 0),
             )
         }
     }
 }
 
-/** The posting bots: upload a finished short to YouTube Shorts and/or a Facebook Page Reel. */
+/** The posting bots: upload a finished short to YouTube Shorts, a Facebook Page Reel and/or Instagram Reels. */
 object Publisher {
     private fun ytToken(s: Store): String {
         if (s.ytAccess.isNotBlank() && System.currentTimeMillis() < s.ytAccessExp - 60_000) return s.ytAccess
@@ -125,6 +138,22 @@ object Publisher {
         s.ytAccess = j.getString("access_token")
         s.ytAccessExp = System.currentTimeMillis() + j.getLong("expires_in") * 1000
         return s.ytAccess
+    }
+
+    /** Uploads the file bytes to Meta's rupload host (used by Facebook Reels and Instagram Reels). */
+    private fun rupload(url: String, token: String, file: File): Pair<Int, String> {
+        val up = URL(url).openConnection() as HttpURLConnection
+        up.requestMethod = "POST"
+        up.doOutput = true
+        up.connectTimeout = 30_000
+        up.readTimeout = 300_000
+        up.setFixedLengthStreamingMode(file.length())
+        up.setRequestProperty("Authorization", "OAuth $token")
+        up.setRequestProperty("offset", "0")
+        up.setRequestProperty("file_size", file.length().toString())
+        up.setRequestProperty("Content-Type", "application/octet-stream")
+        file.inputStream().use { i -> up.outputStream.use { o -> i.copyTo(o) } }
+        return Http.readBody(up)
     }
 
     /** Returns the new video id. */
@@ -189,18 +218,7 @@ object Publisher {
         val videoId = start.getString("video_id")
         val uploadUrl = start.optString("upload_url", "https://rupload.facebook.com/video-upload/$v/$videoId")
 
-        val up = URL(uploadUrl).openConnection() as HttpURLConnection
-        up.requestMethod = "POST"
-        up.doOutput = true
-        up.connectTimeout = 30_000
-        up.readTimeout = 300_000
-        up.setFixedLengthStreamingMode(file.length())
-        up.setRequestProperty("Authorization", "OAuth ${s.fbToken}")
-        up.setRequestProperty("offset", "0")
-        up.setRequestProperty("file_size", file.length().toString())
-        up.setRequestProperty("Content-Type", "application/octet-stream")
-        file.inputStream().use { i -> up.outputStream.use { o -> i.copyTo(o) } }
-        val (c2, b2) = Http.readBody(up)
+        val (c2, b2) = rupload(uploadUrl, s.fbToken, file)
         if (c2 !in 200..299) throw IOException("Facebook upload HTTP $c2: ${b2.take(250)}")
 
         val (c3, b3) = Http.postForm(
@@ -211,6 +229,47 @@ object Publisher {
             ),
         )
         if (c3 !in 200..299) throw IOException("Facebook publish HTTP $c3: ${b3.take(250)}")
+    }
+
+    /** Experimental: Instagram Reels through the same Meta token. Needs an IG Professional account linked to the Page. */
+    fun instagram(s: Store, p: Post) {
+        val file = File(p.file)
+        if (!file.exists()) throw IOException("video file is missing")
+        val v = "v26.0"
+        val ig = s.igUserId
+
+        val (c1, b1) = Http.postForm(
+            "https://graph.facebook.com/$v/$ig/media",
+            mapOf(
+                "media_type" to "REELS", "upload_type" to "resumable",
+                "caption" to p.caption, "access_token" to s.fbToken,
+            ),
+        )
+        if (c1 !in 200..299) throw IOException("Instagram start HTTP $c1: ${b1.take(250)}")
+        val j = JSONObject(b1)
+        val container = j.getString("id")
+        val uri = j.optString("uri", "https://rupload.facebook.com/ig-api-upload/$v/$container")
+
+        val (c2, b2) = rupload(uri, s.fbToken, file)
+        if (c2 !in 200..299) throw IOException("Instagram upload HTTP $c2: ${b2.take(250)}")
+
+        var ready = false
+        for (n in 0 until 40) {
+            val (c, b) = Http.get(
+                "https://graph.facebook.com/$v/$container?fields=status_code&access_token=${URLEncoder.encode(s.fbToken, "UTF-8")}"
+            )
+            val status = if (c in 200..299) JSONObject(b).optString("status_code") else ""
+            if (status == "FINISHED") { ready = true; break }
+            if (status == "ERROR" || status == "EXPIRED") throw IOException("Instagram processing failed: $status")
+            Thread.sleep(8_000)
+        }
+        if (!ready) throw IOException("Instagram is still processing, will retry")
+
+        val (c3, b3) = Http.postForm(
+            "https://graph.facebook.com/$v/$ig/media_publish",
+            mapOf("creation_id" to container, "access_token" to s.fbToken),
+        )
+        if (c3 !in 200..299) throw IOException("Instagram publish HTTP $c3: ${b3.take(250)}")
     }
 }
 
@@ -225,14 +284,14 @@ object Scheduler {
     }
 
     private fun save(s: Store, list: List<Post>) {
-        val done = list.filter { it.yt != "pending" && it.fb != "pending" }.sortedBy { it.whenMs }.takeLast(30)
-        val keep = list.filter { it.yt == "pending" || it.fb == "pending" } + done
+        val done = list.filter { !it.isPending }.sortedBy { it.whenMs }.takeLast(30)
+        val keep = list.filter { it.isPending } + done
         val a = JSONArray()
         keep.sortedBy { it.whenMs }.forEach { a.put(it.toJson()) }
         s.postsJson = a.toString()
     }
 
-    fun pending(s: Store): Int = synchronized(lock) { load(s).count { it.yt == "pending" || it.fb == "pending" } }
+    fun pending(s: Store): Int = synchronized(lock) { load(s).count { it.isPending } }
 
     private fun slots(s: Store): List<Pair<Int, Int>> {
         val parsed = s.postTimes.split(",").mapNotNull {
@@ -242,6 +301,13 @@ object Scheduler {
             if (h in 0..23 && mi in 0..59) h to mi else null
         }.sortedWith(compareBy({ it.first }, { it.second }))
         return parsed.ifEmpty { listOf(9 to 0, 19 to 0) }
+    }
+
+    /** postDays is 7 characters, Sunday first, "1" = post on that day. All zeros means every day. */
+    private fun dayAllowed(s: Store, dayOfWeek: Int): Boolean {
+        val d = s.postDays
+        if (d.length != 7 || !d.contains('1')) return true
+        return d[dayOfWeek - 1] == '1'
     }
 
     private fun nextSlot(s: Store, after: Long): Long {
@@ -254,6 +320,7 @@ object Scheduler {
                 c.set(Calendar.MINUTE, m)
                 c.set(Calendar.SECOND, 0)
                 c.set(Calendar.MILLISECOND, 0)
+                if (!dayAllowed(s, c.get(Calendar.DAY_OF_WEEK))) continue
                 if (c.timeInMillis > after) return c.timeInMillis
             }
         }
@@ -263,7 +330,8 @@ object Scheduler {
     fun enqueue(s: Store, file: File, c: Candidate) {
         val yt = if (s.postYT && s.ytRefresh.isNotBlank()) "pending" else "off"
         val fb = if (s.postFB && s.fbPageId.isNotBlank() && s.fbToken.isNotBlank()) "pending" else "off"
-        if (yt == "off" && fb == "off") {
+        val ig = if (s.postIG && s.igUserId.isNotBlank() && s.fbToken.isNotBlank()) "pending" else "off"
+        if (yt == "off" && fb == "off" && ig == "off") {
             BotLog.log("Auto-post is on but no account is connected, skipping post for ${c.title}")
             return
         }
@@ -274,9 +342,9 @@ object Scheduler {
 
         synchronized(lock) {
             val all = load(s)
-            val last = all.filter { it.yt == "pending" || it.fb == "pending" }.maxOfOrNull { it.whenMs } ?: 0L
+            val last = all.filter { it.isPending }.maxOfOrNull { it.whenMs } ?: 0L
             val whenMs = nextSlot(s, maxOf(System.currentTimeMillis(), last))
-            all.add(Post(UUID.randomUUID().toString(), file.absolutePath, c.title, caption, tags, whenMs, yt, fb, 0))
+            all.add(Post(UUID.randomUUID().toString(), file.absolutePath, c.title, caption, tags, whenMs, yt, fb, ig, 0))
             save(s, all)
             BotLog.log("Scheduled \"${c.title}\" for ${java.text.SimpleDateFormat("EEE d MMM HH:mm", java.util.Locale.US).format(java.util.Date(whenMs))}")
         }
@@ -285,7 +353,7 @@ object Scheduler {
     /** Called every minute by the service: posts anything that is due. */
     fun tick(s: Store) {
         val now = System.currentTimeMillis()
-        val due = synchronized(lock) { load(s).filter { it.whenMs <= now && (it.yt == "pending" || it.fb == "pending") } }
+        val due = synchronized(lock) { load(s).filter { it.whenMs <= now && it.isPending } }
         for (p in due) {
             var failed = false
             if (p.yt == "pending") {
@@ -302,11 +370,19 @@ object Scheduler {
                     BotLog.log("Facebook Reel published: ${p.title}")
                 } catch (e: Exception) { failed = true; BotLog.log("Facebook post failed: ${e.message}") }
             }
+            if (p.ig == "pending") {
+                try {
+                    Publisher.instagram(s, p)
+                    p.ig = "done"
+                    BotLog.log("Instagram Reel published: ${p.title}")
+                } catch (e: Exception) { failed = true; BotLog.log("Instagram post failed: ${e.message}") }
+            }
             if (failed) {
                 p.tries++
                 if (p.tries >= 3) {
                     if (p.yt == "pending") p.yt = "failed"
                     if (p.fb == "pending") p.fb = "failed"
+                    if (p.ig == "pending") p.ig = "failed"
                     BotLog.log("Giving up on post: ${p.title}")
                 } else {
                     p.whenMs = System.currentTimeMillis() + RETRY_MS
@@ -319,7 +395,7 @@ object Scheduler {
                 if (i >= 0) all[i] = p
                 save(s, all)
             }
-            if (s.deleteAfter && p.yt != "pending" && p.fb != "pending" && p.yt != "failed" && p.fb != "failed") {
+            if (s.deleteAfter && !p.isPending && !p.anyFailed) {
                 File(p.file).delete()
             }
         }
